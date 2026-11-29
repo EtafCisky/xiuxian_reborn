@@ -1,0 +1,8 @@
+{
+  "admin_qq": {
+    "description": "修仙新篇管理员 QQ 号",
+    "type": "list",
+    "default": [],
+    "hint": "每项填写一个纯数字 QQ 号，仅 QQ OneBot 生效。留空则禁用修仙新篇管理员命令。"
+  }
+}
