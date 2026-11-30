@@ -91,7 +91,7 @@ class GroupPrefixFilter(filter.CustomFilter):
         return _group_command(event) is not None
 
 
-@register(NAME, 'Xiuxian Reborn', '按玩法分区的修仙模拟器', '1.4.1')
+@register(NAME, 'Xiuxian Reborn', '按玩法分区的修仙模拟器', '1.4.2')
 class XiuxianReborn(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
