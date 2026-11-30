@@ -29,6 +29,7 @@ _EXPANSION_COST = {8: 10, 12: 25}
 _MAX_INT = (1 << 63) - 1
 _LOG_LIMIT = 20
 _PUBLIC_LIMIT = 20
+_ROSTER_PAGE_SIZE = 14  # 为页外本人预留一行。
 _BAG = {HERB: '材料', FORGE_MATERIAL: '材料', '材料': '材料', SEED: '种子', PILL: '丹药'}
 Timestamp = int | float | Callable[[], float] | None
 
@@ -215,6 +216,57 @@ def list_public(store: CharacterStore, account: str, query: str = '', *,
     return '\n'.join(lines)
 
 
+def _display_name(name: str) -> str:
+    # 旧角色的姓名可能来自平台昵称，不信任其中的控制符和排版分隔符。
+    visible = ''.join(' ' if ch.isspace() or ch in '｜：' else ch for ch in name
+                      if ch.isspace() or category(ch) not in ('Cc', 'Cf', 'Cs'))
+    return ' '.join(visible.split())[:24] or '无名道友'
+
+
+def roster(store: CharacterStore, account: str, page: int | str = 1, *, now: Timestamp = None) -> str:
+    """本宗姓名名册；每页最多 15 人（14 名分页成员及必要时补列的本人）。"""
+    from . import sect_tasks
+
+    try:
+        page = _positive_id(page)
+    except ValueError:
+        raise ValueError('页码必须是有效的正整数。') from None
+    with store._connection() as db:
+        db.execute('BEGIN')
+        sid, name, leader, _, funds, _ = _own(db, account)
+        count = db.execute('SELECT COUNT(*) FROM sect_members WHERE sect_id = ?', (sid,)).fetchone()[0]
+        pages = (count + _ROSTER_PAGE_SIZE - 1) // _ROSTER_PAGE_SIZE
+        if page > pages:
+            raise ValueError(f'名册仅有 {pages} 页，请填写 1～{pages}。')
+        # 宗主首列，其余按当前任期入宗顺序；姓名变更不影响稳定分页。
+        rows = db.execute(
+            'SELECT account FROM sect_members WHERE sect_id = ? '
+            'ORDER BY (account = ?) DESC, joined_order ASC LIMIT ? OFFSET ?',
+            (sid, leader, _ROSTER_PAGE_SIZE, (page - 1) * _ROSTER_PAGE_SIZE),
+        ).fetchall()
+        accounts = [row[0] for row in rows]
+        if account not in accounts:
+            accounts.append(account)
+        contributions = sect_tasks.member_contributions(db, sid, accounts, _now(now))
+        lines = [f'「{name}」本宗姓名名册｜第 {page}/{pages} 页｜成员 {count} 人',
+                 f'宗门公账余额：{funds}（宗门贡献，可用于升级；非个人贡献之和）',
+                 f'排序：宗主在前，其余按本次入宗先后；每页 {_ROSTER_PAGE_SIZE} 人，页外本人另列。']
+        for member in accounts:
+            daily, points = contributions[member]
+            who = _display_name(store._load(db, member).name)
+            role = '宗主' if member == leader else '成员'
+            marker = '｜本人' if member == account else ''
+            lines.append(f'姓名：{who}｜{role}{marker}｜本宗累计日常贡献 {daily}｜本周有效劳绩 {points}')
+        lines.extend((
+            '日常贡献按本宗可追溯的已完成日常累加档位（1/2/3）；换宗分别累计，重入同宗保留，销号重建不继承。',
+            '本周劳绩按北京时间，只计当前任期，退宗重入从零累计；旧任期审查及领奖规则不变。',
+            '周常达标的宗门贡献只入公账，不按排名分给个人；日常贡献和劳绩不相加。',
+        ))
+        if page < pages:
+            lines.append(f'下一页：宗门名单 {page + 1}')
+        return '\n'.join(lines)
+
+
 def status(store: CharacterStore, account: str) -> str:
     _identity(account)
     with store._connection() as db:
@@ -224,7 +276,7 @@ def status(store: CharacterStore, account: str) -> str:
         sect_id, name, leader, level, funds, slots = _own(db, account)
         halls = dict(db.execute('SELECT hall, level FROM sect_halls WHERE sect_id = ?', (sect_id,)))
         count = db.execute('SELECT COUNT(*) FROM sect_members WHERE sect_id = ?', (sect_id,)).fetchone()[0]
-        return '\n'.join((f'「{name}」#{sect_id}｜宗门 {level} 级｜宗门贡献 {funds}',
+        return '\n'.join((f'「{name}」#{sect_id}｜宗门 {level} 级｜宗门公账余额：{funds}（宗门贡献）',
                           f'宗主 QQ {_identity(leader)[1]}｜成员 {count} 人｜仓库 {slots} 格',
                           *(f'{title} {halls.get(key, 0)} 级（+{2 * halls.get(key, 0)}%）'
                             for key, title in HALL_NAMES.items())))

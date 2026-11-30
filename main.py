@@ -37,12 +37,14 @@ def _positive_digits(value: str) -> bool:
     return isinstance(value, str) and bool(value) and value.isascii() and value.isdecimal() and value[0] != '0'
 
 
-def panel(player: character.Character) -> str:
+def panel(player: character.Character, partner: str | None = None) -> str:
     state = ('秘境中' if player.secret_run is not None else f'组队中（{player.team_id}）' if player.team_id is not None
              else '闭关中' if player.retreat_since is not None
              else '历练中' if player.adventure_route else '空闲')
     gold = player.stacks.get('灵石', {}).get('灵石', 0)
-    lines = [f'【道籍】{player.name}｜{player.path}｜{character.realm_label(player)}',
+    lines = [f'【仙籍】姓名：{player.name}｜道号：{character.display_dao(player)}',
+             f'道侣：{partner or "暂无"}',
+             f'{player.path}｜{character.realm_label(player)}',
              f'修为：{character.format_xp(player.cultivation)}｜灵根：{player.root}｜体质：{player.body or "无"}',
              f'状态：{state}｜灵石：{gold}',
              '属性　最终（基础＋灵根＋装备＋秘籍＋永久丹药）']
@@ -89,7 +91,7 @@ class GroupPrefixFilter(filter.CustomFilter):
         return _group_command(event) is not None
 
 
-@register(NAME, 'Xiuxian Reborn', '按玩法分区的修仙模拟器', '0.14.0')
+@register(NAME, 'Xiuxian Reborn', '按玩法分区的修仙模拟器', '1.4.1')
 class XiuxianReborn(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
@@ -140,7 +142,7 @@ class XiuxianReborn(Star):
     def _create(self, event, path):
         player = self.store.add(account(event), lambda: character.create(event.get_sender_name() or '无名道友', path, self.rng))
         root_name = player.root if player.root.endswith('灵根') else f'{player.root}灵根'
-        return f'建号成功，道籍已立：{player.path}｜{root_name}｜体质：{player.body or "无"}。可用「面板」「闭关」。'
+        return f'建号成功，道籍已立：{player.path}｜{root_name}｜体质：{player.body or "无"}。可用「仙籍」「闭关」。'
 
     @staticmethod
     def _breakthrough_info(player, use_pill):
@@ -254,7 +256,7 @@ class XiuxianReborn(Star):
     async def help(self, event: AstrMessageEvent):
         yield event.plain_result(
             '【修仙新篇 · 道途指引】\n'
-            '入门：建号 灵修／建号 体修 · 面板 · 销号（需要二次确认）\n'
+            '入门：建号 灵修／建号 体修 · 仙籍 · 改姓名 · 改道号 · 销号（需要二次确认）\n'
             '修炼：闭关 · 出关 · 突破信息（查看要求）· 突破（立即尝试）· 服丹 <丹名>（冲关丹可预服叠加）\n'
             '日常：历练 · 历练 1（自动发奖）· 退出历练\n'
             '悬赏：悬赏 · 悬赏 1 · 交差 · 放弃悬赏\n'
@@ -266,7 +268,8 @@ class XiuxianReborn(Star):
             '秘境：秘境 · 秘境 青石洞 · 选择 <首领> · 探索 · 退出秘境\n'
             '组队：组队 @队友（发邀请）· 同意 <队伍ID> · 组队（查看队伍）· 退队\n'
             '组队秘境：组队秘境 <名称或编号> · 组队选择 <首领> · 组队探索（金丹起推荐三人）\n'
-            '宗门：宗门帮助 · 宗门列表 · 宗门任务 · 周委托排行\n'
+            '招募：招募 [秘境] · 招募板 · 加入招募 <队号> · 撤销招募\n'
+            '宗门：宗门帮助 · 宗门列表 · 宗门名单 · 宗门任务 · 周委托排行\n'
             '互动：合欢阁 · 双修 <QQ号或@队友> [分钟] · 接受双修 <编号> · 结为道侣 <QQ号或@队友> · 接受道侣 <编号>\n'
             '切磋：切磋 <QQ号或@对手> · 接受切磋 <编号>\n'
             '排行：战力排行（切磋积分）· 境界修为排行 · 财富排行\n'
@@ -353,13 +356,32 @@ class XiuxianReborn(Star):
             text = str(exc)
         yield event.plain_result(text)
 
-    @filter.command('面板')
+    @filter.command('仙籍', alias={'面板'})
     async def character_panel(self, event: AstrMessageEvent):
+        def render(key):
+            with self.store._connection() as db:
+                db.execute('BEGIN')
+                return panel(self.store._load(db, key), dual.partner_display(self.store, db, key))
+
         try:
-            text = panel(await asyncio.to_thread(self.store.get, account(event)))
+            text = await asyncio.to_thread(render, account(event))
         except ValueError as exc:
             text = str(exc)
         yield event.plain_result(text)
+
+    @filter.command('改姓名')
+    async def rename_character(self, event: AstrMessageEvent, name: str = '', extra: str = ''):
+        if extra or not name:
+            yield event.plain_result('用法：改姓名 <姓名>。')
+            return
+        yield event.plain_result(await self._loadout_command(event, lambda p, n: character.set_identity(p, n), name))
+
+    @filter.command('改道号')
+    async def rename_dao(self, event: AstrMessageEvent, name: str = '', extra: str = ''):
+        if extra or not name:
+            yield event.plain_result('用法：改道号 <道号>。')
+            return
+        yield event.plain_result(await self._loadout_command(event, lambda p, n: character.set_identity(p, n, dao=True), name))
 
     @filter.command('闭关')
     async def start_retreat(self, event: AstrMessageEvent):
@@ -434,9 +456,9 @@ class XiuxianReborn(Star):
                                             require_no_dual=True) if name else trials.available_trials())
         yield event.plain_result(text)
 
-    async def _team_command(self, event, action, *args):
+    async def _team_command(self, event, action, *args, **kwargs):
         try:
-            return await asyncio.to_thread(action, self.store, event.get_platform_id(), account(event), *args)
+            return await asyncio.to_thread(action, self.store, event.get_platform_id(), account(event), *args, **kwargs)
         except ValueError as exc:
             return str(exc)
 
@@ -463,7 +485,7 @@ class XiuxianReborn(Star):
         if not targets:
             yield event.plain_result('请用群聊的艾特功能选择队友，手打 @ 文本或艾特机器人不能邀请。')
             return
-        result = await self._team_command(event, team.invite_many, tuple(targets))
+        result = await self._team_command(event, team.invite_many, tuple(targets), now=time)
         if isinstance(result, team.InvitationBatch):
             yield event.chain_result([*(At(qq=qq) for qq in result.invited), Plain(text=result.message())])
         else:
@@ -471,14 +493,14 @@ class XiuxianReborn(Star):
 
     @filter.command('建队')
     async def team_create(self, event: AstrMessageEvent):
-        yield event.plain_result(await self._team_command(event, team.create))
+        yield event.plain_result(await self._team_command(event, team.create, now=time))
 
     @filter.command('邀请')
     async def team_invite(self, event: AstrMessageEvent, name: str = '', extra: str = ''):
         if extra or not _positive_digits(name) or len(name) > 20 or event.get_platform_name() != 'aiocqhttp':
             yield event.plain_result('用法：在 QQ OneBot 发送「邀请 <队友QQ号>」。')
             return
-        yield event.plain_result(await self._team_command(event, team.invite, name))
+        yield event.plain_result(await self._team_command(event, team.invite, name, now=time))
 
     @filter.command('队伍邀请')
     async def team_invites(self, event: AstrMessageEvent):
@@ -489,7 +511,27 @@ class XiuxianReborn(Star):
         if not name or extra:
             yield event.plain_result('用法：「/同意 <队号>」，例如「/同意 12」。')
             return
-        yield event.plain_result(await self._team_command(event, team.accept, name))
+        yield event.plain_result(await self._team_command(event, team.accept, name, now=time))
+
+    @filter.command('招募')
+    async def publish_recruitment(self, event: AstrMessageEvent, name: str = '', extra: str = ''):
+        text = ('用法：招募 [秘境名称或编号]。' if extra else
+                await self._team_command(event, team.publish_recruitment, name, now=time))
+        yield event.plain_result(text)
+
+    @filter.command('招募板')
+    async def list_recruitment(self, event: AstrMessageEvent):
+        yield event.plain_result(await self._team_command(event, team.list_recruitment))
+
+    @filter.command('加入招募')
+    async def join_recruitment(self, event: AstrMessageEvent, name: str = '', extra: str = ''):
+        text = ('用法：加入招募 <队号>，发送「招募板」查看。' if not name or extra else
+                await self._team_command(event, team.join_recruitment, name, now=time))
+        yield event.plain_result(text)
+
+    @filter.command('撤销招募')
+    async def cancel_recruitment(self, event: AstrMessageEvent):
+        yield event.plain_result(await self._team_command(event, team.cancel_recruitment))
 
     @filter.command('组队秘境')
     async def team_enter(self, event: AstrMessageEvent, name: str = ''):
@@ -530,6 +572,17 @@ class XiuxianReborn(Star):
     @filter.command('宗门')
     async def show_sect(self, event: AstrMessageEvent):
         yield event.plain_result(await self._sect_command(event, sect.status))
+
+    @filter.command('宗门名单', alias={'宗门名册'})
+    async def sect_roster(self, event: AstrMessageEvent, page: str = '', extra: str = ''):
+        if extra or (page and (not _positive_digits(page) or len(page) > 4)):
+            yield event.plain_result('用法：宗门名单 [页码]。')
+            return
+        try:
+            text = await asyncio.to_thread(sect.roster, self.store, account(event), int(page or 1), now=time)
+        except ValueError as exc:
+            text = str(exc)
+        yield event.plain_result(text)
 
     @filter.command('建宗')
     async def create_sect(self, event: AstrMessageEvent, name: str = '', extra: str = ''):
@@ -668,6 +721,8 @@ class XiuxianReborn(Star):
         except ValueError as exc:
             yield event.plain_result(str(exc))
             return
+        if isinstance(text, tuple):
+            text, notify = text
         if targets and notify:
             yield event.chain_result([At(qq=target), Plain(text=text)])
         else:
@@ -699,6 +754,8 @@ class XiuxianReborn(Star):
     async def invite_partner(self, event: AstrMessageEvent, first: str = '', extra: str = ''):
         def invite(key, target, _minutes):
             identifier = dual.partner_invite(self.store, key, target, time)
+            if isinstance(identifier, str):
+                return identifier, False  # 天雷提示不是邀约，不艾特收件人。
             return (f'已发出道侣邀请 #{identifier}。对方可发「接受道侣 {identifier}」或「拒绝道侣 {identifier}」。')
         async for reply in self._pair_request(event, '结为道侣', first, extra=extra, action=invite):
             yield reply

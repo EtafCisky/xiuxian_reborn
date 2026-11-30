@@ -2,7 +2,7 @@
 import json
 
 from . import auction
-from .character import format_xp, realm_label
+from .character import display_dao, format_xp, realm_label
 
 _LIMIT = 10
 
@@ -33,7 +33,7 @@ def _board(store, account: str, *, wealth: bool) -> str:
             else:
                 order = (-player.realm, -player.stage, -player.cultivation)
                 detail = f'{realm_label(player)}｜修为 {format_xp(player.cultivation)}'
-            name = ' '.join(player.name.split())[:32] or '无名道友'
+            name = ' '.join(display_dao(player).split())[:32] or '无名道友'
             entries.append((order, key, name, detail))
     entries.sort()  # 同值由账号键稳定打破，账号本身不显示。
     title = ('【财富排行】按灵石总额（含未结算的拍卖押金，不估价装备材料）'

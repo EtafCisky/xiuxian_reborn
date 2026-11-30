@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from . import alchemy, combat, team, trials
+from .character import display_dao
 
 if TYPE_CHECKING:
     import sqlite3
@@ -230,7 +231,7 @@ def ranked(store: CharacterStore, account: str) -> str:
                           (scope, RANK_LIMIT)).fetchall()
         lines = [f'战力榜｜切磋 Elo（前 {RANK_LIMIT} 名，仅计分场次）']
         for place, (key, rating, games, wins, draws) in enumerate(rows, 1):
-            name = store._load(db, key).name + ('（你）' if key == account else '')
+            name = display_dao(store._load(db, key)) + ('（你）' if key == account else '')
             lines.append(f'{place}. {name}｜{rating} 分｜{games} 场（{wins} 胜/{games - wins - draws} 负/{draws} 平）')
         if not rows:
             lines.append('暂无有计分场次的角色。')

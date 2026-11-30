@@ -208,6 +208,7 @@ def inventory(player: Character) -> str:
                     if count > 0)
     if relics:
         lines.append(f'{RELIC_CATEGORY}：' + '、'.join(f'{name} ×{count}' for name, count in relics))
+        lines.append('遗存仅供收藏或记录，不可装备、服用、研习或作为材料；可用品已归入对应分类。')
     return '\n'.join(lines)
 
 

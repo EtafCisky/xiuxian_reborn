@@ -10,6 +10,8 @@ import math
 import sqlite3
 from typing import TYPE_CHECKING
 
+from .character import display_dao
+
 if TYPE_CHECKING:
     from ..storage import CharacterStore
 
@@ -72,6 +74,8 @@ def init(db: sqlite3.Connection) -> None:
         'event TEXT NOT NULL, target INTEGER NOT NULL, progress INTEGER NOT NULL DEFAULT 0, '
         'state TEXT NOT NULL DEFAULT \'active\', PRIMARY KEY (account, day))',
         'CREATE INDEX IF NOT EXISTS sect_task_daily_tenure ON sect_task_daily (tenure, state)',
+        'CREATE INDEX IF NOT EXISTS sect_task_daily_contribution '
+        'ON sect_task_daily (sect_id, account, state)',
         'CREATE TABLE IF NOT EXISTS sect_task_weekly ('
         'sect_id INTEGER NOT NULL, week INTEGER NOT NULL, accepted_at REAL NOT NULL, '
         'target INTEGER NOT NULL, funds INTEGER NOT NULL, points INTEGER NOT NULL DEFAULT 0, '
@@ -108,6 +112,27 @@ def _week(now: float) -> int:
     # Unix 日 0 为周四，先移到北京时间日界再向下取周一。
     weekday = ((day + _BEIJING_OFFSET) // _DAY + 3) % 7
     return day - weekday * _DAY
+
+
+def member_contributions(db: sqlite3.Connection, sect_id: int, accounts: list[str],
+                         now: float) -> dict[str, tuple[int, int]]:
+    """当前成员的本宗累计日常贡献、本周当前任期劳绩；只读已存事实。
+
+    日常按 complete 行 tier 求和，同宗跨任期保留；销号任期不归属新角色。
+    周常资金是宗门公账奖励，无法按个人排名反推，故不计入个人日常累计。
+    """
+    if not accounts:
+        return {}
+    placeholders = ', '.join('?' for _ in accounts)
+    return {account: (daily, points) for account, daily, points in db.execute(
+        'SELECT m.account, COALESCE(('
+        'SELECT SUM(t.tier) FROM sect_task_daily t LEFT JOIN sect_task_departures d ON d.tenure = t.tenure '
+        "WHERE t.sect_id = m.sect_id AND t.account = m.account AND t.state = 'complete' "
+        'AND COALESCE(d.deleted, 0) = 0), 0), COALESCE(w.points, 0) FROM sect_members m '
+        'LEFT JOIN sect_task_weekly_work w ON w.sect_id = m.sect_id AND w.account = m.account '
+        f'AND w.tenure = m.joined_order AND w.week = ? WHERE m.sect_id = ? AND m.account IN ({placeholders})',
+        (_week(now), sect_id, *accounts),
+    )}
 
 
 def _membership(db, account):
@@ -196,10 +221,16 @@ def _tier_extras_text(tier: int) -> str:
     return '、'.join(f'{name} ×{amount}' for _, name, amount in WEEKLY_TIER_EXTRAS.get(tier, ()))
 
 
-def _rank_line(rank, account, points, herbs, copper, *, projected=False):
+def _rank_line(store, db, rank, account, points, herbs, copper, *, projected=False):
     from . import sect
 
-    who = f'QQ {sect._identity(account)[1]}' if account is not None else '已销号'
+    if account is None:
+        who = '已销号'
+    else:
+        try:
+            who = sect._display_name(display_dao(store._load(db, account)))
+        except ValueError:  # 历史榜可能引用存档中已不存在的角色。
+            who = '角色不可用'
     label = '额外奖（达标且任期合格时）' if projected and herbs else '额外奖'
     return f'第 {rank} 名｜{who}｜劳绩 {points}｜{label}：{_reward_text(herbs, copper)}'
 
@@ -248,7 +279,7 @@ def ranking(store: CharacterStore, account: str, now: float) -> str:
                  '按有效劳绩降序，同分按本次入宗先后；周截止按仍具领奖资格的任期定榜，前三不扩容。',
                  '本周榜（暂定）：']
         current = _current_rank_rows(db, sect_id, week, tenure, _BOARD_LIMIT)
-        lines.extend(_rank_line(rank, player, points, *_rank_reward(rank), projected=True)
+        lines.extend(_rank_line(store, db, rank, player, points, *_rank_reward(rank), projected=True)
                      for rank, player, points, _ in current)
         if not current:
             lines.append('本周尚无上榜劳绩。')
@@ -260,7 +291,7 @@ def ranking(store: CharacterStore, account: str, now: float) -> str:
             result = '达标' if outcome == 'complete' else '未达标'
             lines.append(f'最近结算榜（{result} {total}/{goal}）：')
             recent = _recent_rank_rows(db, sect_id, previous_week, account, _BOARD_LIMIT)
-            lines.extend(_rank_line(*row) for row in recent)
+            lines.extend(_rank_line(store, db, *row) for row in recent)
             if not recent:
                 lines.append('无排名记录（没有符合资格的劳绩）。')
             if not any(row[1] == account for row in recent):

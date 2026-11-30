@@ -18,7 +18,7 @@ _CHARACTER_FIELDS = {field.name for field in fields(Character)}
 # The same new-format database may predate the additive crafting fields.
 _OPTIONAL_FIELDS = {'brew_remaining', 'brew_seconds', 'forge_paid', 'gear_affixes',
                     'retreat_pill', 'retreat_pill_bonus_percent', 'retreat_pill_minutes',
-                    'life_pills', 'life_active', 'battle_pill', 'battle_pill_token', 'pill_stats', 'breakthrough_pills'}
+                    'life_pills', 'life_active', 'battle_pill', 'battle_pill_token', 'pill_stats', 'breakthrough_pills', 'dao_name'}
 _OLD_SAVE_ERROR = '此数据库不是当前版本的修仙存档。请先备份并保留原库，再另建新库；不会自动迁移或重置。'
 
 

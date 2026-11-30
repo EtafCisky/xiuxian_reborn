@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 
 MAX_MEMBERS = 3
+Clock = int | float | Callable[[], float]
 _MAX_TEAM_ID = (1 << 63) - 1
 
 
@@ -73,10 +74,16 @@ def _ensure_schema(db: sqlite3.Connection) -> None:
     db.execute('''CREATE TABLE IF NOT EXISTS secret_team_invites (
         team_id INTEGER NOT NULL, invitee TEXT NOT NULL, PRIMARY KEY (team_id, invitee))''')
     db.execute('CREATE INDEX IF NOT EXISTS secret_team_invites_inbox ON secret_team_invites (invitee)')
+    db.execute('''CREATE TABLE IF NOT EXISTS secret_team_recruitment (
+        team_id INTEGER PRIMARY KEY, map_key TEXT NOT NULL)''')
+
+
+def _table_exists(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
 
 
 def _initialized(db: sqlite3.Connection) -> bool:
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'secret_teams'").fetchone() is not None
+    return _table_exists(db, 'secret_teams')
 
 
 @contextmanager
@@ -134,11 +141,37 @@ def _require_idle(player: Character, db: sqlite3.Connection, account: str, now: 
         raise ValueError(f'{player.name} 尚在历练途中。')
 
 
-def _join(store: CharacterStore, db: sqlite3.Connection, account: str, player: Character, team_id: int) -> None:
+def _timestamp(now: Clock) -> float:
+    return now() if callable(now) else now
+
+
+def _cooldown_error(player: Character, now: float) -> str | None:
+    remaining = player.secret_cooldown_until - int(now)
+    if remaining > 0:
+        return f'{player.name} 的秘境入场冷却还需 {secret._cooldown(remaining)}。'
+    return None
+
+
+def _require_cooldown_ready(player: Character, now: float) -> None:
+    if error := _cooldown_error(player, now):
+        raise ValueError(error)
+
+
+def _withdraw_recruitment(db: sqlite3.Connection, team_id: int) -> bool:
+    # 销号也会直接调用这里；旧存档可能还没有招募表。
+    if not _table_exists(db, 'secret_team_recruitment'):
+        return False
+    return db.execute('DELETE FROM secret_team_recruitment WHERE team_id = ?', (team_id,)).rowcount > 0
+
+
+def _join(store: CharacterStore, db: sqlite3.Connection, account: str, player: Character, team_id: int,
+          *, fills_team: bool = False) -> None:
     db.execute('INSERT INTO secret_team_members (account, team_id) VALUES (?, ?)', (account, team_id))
     player.team_id = team_id
     _save(store, db, account, player)
     db.execute('DELETE FROM secret_team_invites WHERE invitee = ?', (account,))
+    if fills_team:
+        _withdraw_recruitment(db, team_id)
 
 
 def _members(db: sqlite3.Connection, team: _Team) -> list[tuple[str, dict | None]]:
@@ -166,6 +199,7 @@ def _disband(store: CharacterStore, db: sqlite3.Connection, team_id: int, *, del
             _detach(store, db, team_id, account)
     db.execute('DELETE FROM secret_team_members WHERE team_id = ?', (team_id,))
     db.execute('DELETE FROM secret_team_invites WHERE team_id = ?', (team_id,))
+    _withdraw_recruitment(db, team_id)
     db.execute('DELETE FROM secret_teams WHERE id = ?', (team_id,))
 
 
@@ -180,6 +214,7 @@ def on_character_deleted(store: CharacterStore, db: sqlite3.Connection, account:
         if team.leader == account:
             _disband(store, db, team.id, deleting=account)
         else:
+            _withdraw_recruitment(db, team.id)
             db.execute('DELETE FROM secret_team_members WHERE account = ?', (account,))
             if team.run is not None and not _living(db, team):
                 _disband(store, db, team.id)
@@ -192,12 +227,12 @@ def _create_team(store: CharacterStore, db: sqlite3.Connection, scope: str, acco
     return team_id
 
 
-def create(store: CharacterStore, scope: str, account: str) -> str:
+def create(store: CharacterStore, scope: str, account: str, *, now: Clock = time) -> str:
     account = _account(scope, account)
     with _write(store) as db:
         player = store._load(db, account)
         _require_free(db, account, player)
-        _require_idle(player, db, account, time())
+        _require_idle(player, db, account, _timestamp(now))
         team_id = _create_team(store, db, scope, account, player)
         return (f'队伍 #{team_id} 已创建（1/{MAX_MEMBERS}）。'
                 '可发送「/组队 @队友」「邀请 <QQ>」或直接「组队秘境 <名称>」。')
@@ -218,11 +253,14 @@ def _invitee(scope: str, account: str, qq: str) -> str:
     return target
 
 
-def _check_invitee(store: CharacterStore, db: sqlite3.Connection, target: str) -> None:
+def _check_invitee(store: CharacterStore, db: sqlite3.Connection, target: str, now: float) -> None:
     if not db.execute('SELECT 1 FROM characters WHERE account = ?', (target,)).fetchone():
         raise _InvalidInvitee('此 QQ 在当前适配器尚未建号。')
-    if _has_membership(db, target, store._load(db, target)):
+    player = store._load(db, target)
+    if _has_membership(db, target, player):
         raise _InvalidInvitee('此账号已在队伍中。')
+    if error := _cooldown_error(player, now):
+        raise _InvalidInvitee(error)
 
 
 def _record_invite(db: sqlite3.Connection, team_id: int, target: str) -> None:
@@ -230,38 +268,43 @@ def _record_invite(db: sqlite3.Connection, team_id: int, target: str) -> None:
                (team_id, target))
 
 
-def invite(store: CharacterStore, scope: str, account: str, qq: str) -> str:
+def invite(store: CharacterStore, scope: str, account: str, qq: str, *, now: Clock = time) -> str:
     account = _account(scope, account)
     qq = qq.strip()
     target = _invitee(scope, account, qq)
     with _write(store) as db:
         team = _require_team(store, db, scope, account, leader_only=True)
         _open_slots(db, team)
-        _check_invitee(store, db, target)
+        timestamp = _timestamp(now)
+        _require_cooldown_ready(store._load(db, account), timestamp)
+        _check_invitee(store, db, target, timestamp)
         _record_invite(db, team.id, target)
         return f'已记录队伍 #{team.id} 的邀请；对方可直接发送「/同意 {team.id}」入队。'
 
 
-def invite_many(store: CharacterStore, scope: str, account: str, qqs: tuple[str, ...]) -> InvitationBatch:
+def invite_many(store: CharacterStore, scope: str, account: str, qqs: tuple[str, ...],
+                *, now: Clock = time) -> InvitationBatch:
     """按艾特顺序邀请，单次按当前空位截断；待同意邀请不占位。"""
     account = _account(scope, account)
     with _write(store) as db:
         player = store._load(db, account)
+        timestamp = _timestamp(now)
         if player.team_id is None:
             _require_free(db, account, player)
-            _require_idle(player, db, account, time())
+            _require_idle(player, db, account, timestamp)
             remaining = MAX_MEMBERS - 1
             existing = None
         else:
             existing = _require_team(store, db, scope, account, leader_only=True)
             remaining = _open_slots(db, existing)
+        _require_cooldown_ready(player, timestamp)
         invitees, skipped = [], []
         for qq in dict.fromkeys(qqs):
             try:
                 target = _invitee(scope, account, qq)
                 if len(invitees) >= remaining:
                     raise _InvalidInvitee('超过当前队伍空位。')
-                _check_invitee(store, db, target)
+                _check_invitee(store, db, target, timestamp)
             except _InvalidInvitee as exc:
                 skipped.append(f'{qq}：{exc}' if qq.isascii() and qq.isdecimal() and len(qq) <= 20 else str(exc))
             else:
@@ -298,19 +341,98 @@ def _open_slots(db: sqlite3.Connection, team: _Team) -> int:
     return slots
 
 
-def accept(store: CharacterStore, scope: str, account: str, team_id: int | str) -> str:
+def accept(store: CharacterStore, scope: str, account: str, team_id: int | str, *, now: Clock = time) -> str:
     account, team_id = _account(scope, account), _number(team_id)
     with _write(store) as db:
         player = store._load(db, account)
+        timestamp = _timestamp(now)
         _require_free(db, account, player)
-        _require_idle(player, db, account, time())
+        _require_idle(player, db, account, timestamp)
+        _require_cooldown_ready(player, timestamp)
         team = _get_team(db, team_id, scope)
         if team is None or not db.execute('SELECT 1 FROM secret_team_invites WHERE team_id = ? AND invitee = ?',
                                           (team_id, account)).fetchone():
             raise ValueError('没有此队伍的有效邀请。')
-        _open_slots(db, team)
-        _join(store, db, account, player, team_id)
+        slots = _open_slots(db, team)
+        _require_cooldown_ready(store._load(db, team.leader), timestamp)
+        _join(store, db, account, player, team_id, fills_team=slots == 1)
         return f'已加入队伍 #{team_id}。发送「组队」查看队伍。'
+
+
+def _find_map(name: str) -> secret.Secret:
+    name = name.strip()
+    for i, place in enumerate(secret.MAPS, 1):
+        if name in (str(i), place.key, place.name):
+            return place
+    raise ValueError('未找到这处秘境，单发「秘境」查看名称和编号。')
+
+
+def publish_recruitment(store: CharacterStore, scope: str, account: str, name: str = '', *, now: Clock = time) -> str:
+    """公开招募；已有招募时更新目标，未组队的队长自动建队。"""
+    account = _account(scope, account)
+    place = _find_map(name.strip() or 'stone_cave')
+    with _write(store) as db:
+        player = store._load(db, account)
+        timestamp = _timestamp(now)
+        if player.team_id is None:
+            _require_free(db, account, player)
+            team = None
+        else:
+            team = _require_team(store, db, scope, account, leader_only=True)
+            _open_slots(db, team)
+        _require_idle(player, db, account, timestamp)
+        _require_cooldown_ready(player, timestamp)
+        team_id = team.id if team else _create_team(store, db, scope, account, player)
+        db.execute('''INSERT INTO secret_team_recruitment (team_id, map_key) VALUES (?, ?)
+            ON CONFLICT(team_id) DO UPDATE SET map_key = excluded.map_key''', (team_id, place.key))
+        return f'队伍 #{team_id} 已发布招募｜目标：{place.name}。队友可发送「加入招募 {team_id}」入队。'
+
+
+def list_recruitment(store: CharacterStore, scope: str, account: str) -> str:
+    account = _account(scope, account)
+    with store._connection() as db:
+        db.execute('BEGIN')
+        store._load(db, account)
+        if not _table_exists(db, 'secret_team_recruitment'):
+            return '当前招募板暂无公开招募。'
+        rows = db.execute('''SELECT t.id, t.leader, r.map_key, COUNT(m.account)
+            FROM secret_team_recruitment AS r JOIN secret_teams AS t ON t.id = r.team_id
+            JOIN secret_team_members AS m ON m.team_id = t.id
+            WHERE t.scope = ? AND t.run IS NULL GROUP BY t.id HAVING COUNT(m.account) < ? ORDER BY t.id''',
+                          (scope, MAX_MEMBERS)).fetchall()
+        if not rows:
+            return '当前招募板暂无公开招募。'
+        return '\n'.join(['公开招募板｜发送「加入招募 <队号>」直接加入', *(
+            f'队伍 #{team_id}｜队长 {store._load(db, leader).name}｜{_find_map(map_key).name}｜{count}/{MAX_MEMBERS}'
+            for team_id, leader, map_key, count in rows
+        )])
+
+
+def join_recruitment(store: CharacterStore, scope: str, account: str, team_id: int | str, *, now: Clock = time) -> str:
+    account, team_id = _account(scope, account), _number(team_id)
+    with _write(store) as db:
+        player = store._load(db, account)
+        timestamp = _timestamp(now)
+        _require_free(db, account, player)
+        _require_idle(player, db, account, timestamp)
+        _require_cooldown_ready(player, timestamp)
+        team = _get_team(db, team_id, scope)
+        if team is None or not db.execute('SELECT 1 FROM secret_team_recruitment WHERE team_id = ?',
+                                          (team_id,)).fetchone():
+            raise ValueError('没有此队伍的有效公开招募。')
+        slots = _open_slots(db, team)
+        _require_cooldown_ready(store._load(db, team.leader), timestamp)
+        _join(store, db, account, player, team_id, fills_team=slots == 1)
+        return f'已加入队伍 #{team_id}。发送「组队」查看队伍。'
+
+
+def cancel_recruitment(store: CharacterStore, scope: str, account: str) -> str:
+    account = _account(scope, account)
+    with _write(store) as db:
+        team = _require_team(store, db, scope, account, leader_only=True)
+        if not _withdraw_recruitment(db, team.id):
+            raise ValueError('本队当前没有公开招募。')
+        return f'队伍 #{team.id} 已撤销招募，队伍仍保留。'
 
 
 def status(store: CharacterStore, scope: str, account: str) -> str:
@@ -352,30 +474,26 @@ def _save_run(db: sqlite3.Connection, team: _Team) -> None:
     db.execute('UPDATE secret_teams SET run = ? WHERE id = ?', (json.dumps(team.run), team.id))
 
 
-def start(store: CharacterStore, scope: str, account: str, name: str, now: int | Callable[[], float]) -> str:
+def start(store: CharacterStore, scope: str, account: str, name: str, now: Clock = time) -> str:
     account = _account(scope, account)
-    name = name.strip()
-    place = next((place for i, place in enumerate(secret.MAPS, 1) if name in (str(i), place.key, place.name)), None)
-    if place is None:
-        raise ValueError('未找到这处秘境，单发「秘境」查看名称和编号。')
+    place = _find_map(name)
     with _write(store) as db:
         team = _require_team(store, db, scope, account, leader_only=True)
         if team.run is not None:
             raise ValueError('队伍已进入秘境。')
-        timestamp = int(now()) if callable(now) else now
+        timestamp = int(_timestamp(now))
         for member, _ in _members(db, team):
             player = store._load(db, member)
             _require_idle(player, db, member, timestamp)
             if not secret.meets_requirement(player, place):
                 raise ValueError(f'{player.name} 须达{secret.requirement_label(place)}境界方可进入{place.name}。')
-            remaining = player.secret_cooldown_until - timestamp
-            if remaining > 0:
-                raise ValueError(f'{player.name} 的秘境入场冷却还需 {secret._cooldown(remaining)}。')
+            _require_cooldown_ready(player, timestamp)
             _save_snapshot(db, member, secret._snapshot(player))
             player.secret_cooldown_until = timestamp + secret.COOLDOWN_SECONDS
             _save(store, db, member, player)
         team.run = {'map': place.key, 'target': None, 'turns': 0, 'defeated': []}
         _save_run(db, team)
+        _withdraw_recruitment(db, team.id)
         db.execute('DELETE FROM secret_team_invites WHERE team_id = ?', (team.id,))
         return (f'队伍 #{team.id} 已进入{place.name}；每位成员开始计各自的 {secret.COOLDOWN_HOURS} 小时共享入场冷却。\n'
                 f'队长可发送「组队选择 <名称或编号>」：{secret._options(place, team.run)}。')

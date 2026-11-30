@@ -108,6 +108,7 @@ class Character:
     battle_pill_token: str | None = None  # 区分先后准备的同名丹药。
     pill_stats: dict[str, int] = field(default_factory=dict)
     breakthrough_pills: dict[str, int] = field(default_factory=dict)
+    dao_name: str | None = None
 
 
 # Delegated persistence runs in the same transaction as the character mutation.
@@ -124,6 +125,26 @@ def record_success(record: SuccessRecorder | None, event: str, subject: str,
         if cycle is not None:
             key += f':{cycle}'
         record(event, key, amount, at)
+
+
+def display_dao(player: Character) -> str:
+    return player.dao_name or player.name
+
+
+def set_identity(player: Character, value: str, *, dao: bool = False) -> str:
+    from unicodedata import category, normalize
+
+    value = normalize('NFKC', value).strip()
+    if not 1 <= len(value) <= 16 or any(category(char)[0] in 'CZ' or char in '@<>|' for char in value):
+        raise ValueError('姓名与道号须为 1～16 个可见字符，不能带空格、控制符或特殊分隔符。')
+    if dao:
+        player.dao_name = value
+    else:
+        # 冻结旧显示名为默认道号，避免改姓名也意外改动榜单。
+        if player.dao_name is None:
+            player.dao_name = player.name
+        player.name = value
+    return f'已将{"道号" if dao else "姓名"}改为「{value}」。'
 
 
 def realm_label(player: Character) -> str:

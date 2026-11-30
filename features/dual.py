@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterator
 
 from . import progression, sect
-from .character import Character, XP_PER_RETREAT_MINUTE, format_xp, specialties
+from .character import Character, XP_PER_RETREAT_MINUTE, display_dao, format_xp, specialties
 
 if TYPE_CHECKING:
     import sqlite3
@@ -20,6 +20,7 @@ DEFAULT_DURATION_MINUTES = DURATION_MINUTES[-1]
 DURATION_SECONDS = DEFAULT_DURATION_MINUTES * 60
 INVITE_SECONDS = 10 * 60
 COOLDOWN_SECONDS = 6 * 3600
+PARTNER_THUNDER_COOLDOWN_SECONDS = 60
 FEE_PER_30_MINUTES = 750
 _LEGACY_DURATION_SECONDS = 30 * 60
 _LEGACY_REWARD_XP = 30 * XP_PER_RETREAT_MINUTE * 110 // 100
@@ -75,6 +76,8 @@ def init(db: sqlite3.Connection) -> None:
         id INTEGER PRIMARY KEY AUTOINCREMENT, inviter TEXT NOT NULL, invitee TEXT NOT NULL,
         expires_at REAL NOT NULL, UNIQUE (inviter, invitee), CHECK (inviter <> invitee))''')
     db.execute('CREATE INDEX IF NOT EXISTS dual_partner_invite_target ON dual_partner_invites (invitee)')
+    db.execute('''CREATE TABLE IF NOT EXISTS dual_partner_thunder (
+        account TEXT PRIMARY KEY NOT NULL, ready_at REAL NOT NULL)''')
 
 
 @contextmanager
@@ -208,6 +211,16 @@ def _minutes(value: int | str) -> int:
 def _partner(db: sqlite3.Connection, account: str) -> str | None:
     row = db.execute('SELECT partner FROM dual_partners WHERE account = ?', (account,)).fetchone()
     return row[0] if row else None
+
+
+def partner_display(store: CharacterStore, db: sqlite3.Connection, account: str) -> str | None:
+    """在调用方的读取事务内查询道侣姓名和道号，不显示账号。"""
+    row = db.execute('''SELECT c.payload FROM dual_partners AS p
+        JOIN characters AS c ON c.account = p.partner WHERE p.account = ?''', (account,)).fetchone()
+    if row is None:
+        return None
+    player = store._decode(row[0])
+    return f'姓名：{player.name}｜道号：{display_dao(player)}'
 
 
 def _fee(db: sqlite3.Connection, account: str, target: str, minutes: int) -> int:
@@ -386,14 +399,16 @@ def cancel(store: CharacterStore, account: str, now: Clock, *, id: int | str | N
         raise ValueError('没有此编号的可取消双修或可撤回邀请。')
 
 
-def partner_invite(store: CharacterStore, account: str, target_qq: str, now: Clock) -> int:
-    """发出十分钟的道侣邀请，只有指定目标同意才建立关系。"""
+def partner_invite(store: CharacterStore, account: str, target_qq: str, now: Clock) -> int | str:
+    """返回十分钟道侣邀请的编号，或已婚发起者的天雷／冷却文案。"""
     target = _target(account, target_qq)
     with _write(store) as db:
         timestamp = _timestamp(now)
-        store._load(db, account)
+        player = store._load(db, account)
         _require_target(db, target)
-        _require_unpaired(db, account, target)
+        blocked = _check_partner_attempt(store, db, account, player, target, timestamp)
+        if blocked is not None:
+            return blocked
         pending = db.execute('SELECT id, expires_at FROM dual_partner_invites WHERE inviter = ? AND invitee = ?',
                              (account, target)).fetchone()
         if pending is not None:
@@ -405,15 +420,35 @@ def partner_invite(store: CharacterStore, account: str, target_qq: str, now: Clo
                           (account, target, timestamp + INVITE_SECONDS)).lastrowid
 
 
-def _require_unpaired(db: sqlite3.Connection, account: str, target: str) -> None:
-    if _partner(db, account) is not None:
-        raise ValueError('你已有道侣，每人最多一位；可先使用「解除道侣」。')
-    if _partner(db, target) is not None:
-        raise ValueError('对方已有道侣，每人最多一位。')
+def _check_partner_attempt(store: CharacterStore, db: sqlite3.Connection, account: str, player: Character,
+                           target: str, timestamp: float) -> str | None:
+    """只检查已验证的道侣请求；主动方已有另一位道侣时拦截并就地结算。"""
+    partner = _partner(db, account)
+    if partner == target:
+        raise ValueError('你们已是道侣，无需再次结缘。')
+    if partner is None:
+        if _partner(db, target) is not None:
+            raise ValueError('对方已有道侣，每人最多一位。')
+        return None
+
+    row = db.execute('SELECT ready_at FROM dual_partner_thunder WHERE account = ?', (account,)).fetchone()
+    if row is not None and row[0] > timestamp:
+        return '你已有道侣，天雷冷却中；本次未结缘，也未扣修为。'
+
+    # 修为以百分位定点保存，只舍去不足 0.01 的扣减；不触发任何战斗或死亡逻辑。
+    loss = max(0, player.cultivation // 10)
+    if loss:
+        player.cultivation -= loss
+        _save(store, db, account, player)
+    db.execute('INSERT INTO dual_partner_thunder (account, ready_at) VALUES (?, ?) '
+               'ON CONFLICT(account) DO UPDATE SET ready_at = excluded.ready_at',
+               (account, timestamp + PARTNER_THUNDER_COOLDOWN_SECONDS))
+    return f'你已有道侣却另求姻缘，天打雷劈！修为 -{format_xp(loss)}，原道侣关系不变。'
 
 
 def partner_accept(store: CharacterStore, account: str, id: int | str, now: Clock) -> str:
-    _identity(account)
+    """接受有效的道侣邀请；返回成功文案或已婚接收者的天雷／冷却文案。"""
+    scope, _ = _identity(account)
     number = _number(id, kind='道侣邀请')
     with _write(store) as db:
         timestamp = _timestamp(now)
@@ -422,14 +457,21 @@ def partner_accept(store: CharacterStore, account: str, id: int | str, now: Cloc
         if pending is None:
             raise ValueError('没有此编号的有效道侣邀请。')
         inviter = pending[0]
-        store._load(db, account)
+        inviter_scope, inviter_qq = _identity(inviter)
+        if inviter_scope != scope:
+            raise ValueError('没有此编号的有效道侣邀请。')
+        player = store._load(db, account)
         _require_target(db, inviter)
-        _require_unpaired(db, account, inviter)
+        blocked = _check_partner_attempt(store, db, account, player, inviter, timestamp)
+        if blocked is not None:
+            db.execute('DELETE FROM dual_partner_invites WHERE id = ?', (number,))
+            return blocked
         db.executemany('INSERT INTO dual_partners (account, partner) VALUES (?, ?)',
                        ((account, inviter), (inviter, account)))
-        db.execute('DELETE FROM dual_partner_invites WHERE inviter IN (?, ?) OR invitee IN (?, ?)',
-                   (account, inviter, account, inviter))
-        return f'已与 QQ {_identity(inviter)[1]} 结为道侣，彼此双修免费。'
+        # 清掉双方互发的邀请，保留涉及第三人的旧邀请供接受时按最新关系校验。
+        db.execute('DELETE FROM dual_partner_invites WHERE id = ? OR (inviter = ? AND invitee = ?)',
+                   (number, account, inviter))
+        return f'已与 QQ {inviter_qq} 结为道侣，彼此双修免费。'
 
 
 def partner_decline(store: CharacterStore, account: str, id: int | str, now: Clock) -> None:
